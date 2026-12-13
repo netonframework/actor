@@ -22,6 +22,20 @@ internal class Directory<K : Any, M : Any, R : Any>(
     private val shards = List(system.limits.shards) { Shard<K, M, R>() }
 
     override suspend fun resolve(key: K, timeout: Duration): Resolution<M, R> {
+        val start = system.limits.mark()
+        try {
+            val result = resolveInternal(key, timeout)
+            val reason = (result as? Resolution.Rejected)?.reason
+            system.limits.event(ActorPhase.RESOLVE, start,
+                if (reason == null) ActorResult.COMPLETED else ActorResult.REJECTED, reason)
+            return result
+        } catch (e: CancellationException) {
+            system.limits.event(ActorPhase.RESOLVE, start, ActorResult.CANCELLED)
+            throw e
+        }
+    }
+
+    private suspend fun resolveInternal(key: K, timeout: Duration): Resolution<M, R> {
         if (system.inside()) return Resolution.Rejected(Reason.Reentrant)
         if (!timeout.isFinite() || !timeout.isPositive()) return Resolution.Rejected(Reason.DeadlineExceeded)
         system.freeze()

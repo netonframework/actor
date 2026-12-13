@@ -35,6 +35,7 @@ sealed interface Resolution<out M : Any, out R : Any> {
 
 enum class StopResult { Drained, Cancelled, StillStopping, CleanupFailed, StaleRef, Reentrant }
 
+@MustUseReturnValues
 interface ActorRef<M : Any, R : Any> {
     val defaultTimeout: Duration get() = 3.seconds
     val generation: Long
@@ -42,6 +43,7 @@ interface ActorRef<M : Any, R : Any> {
     suspend fun ask(message: M, timeout: Duration = defaultTimeout): Outcome<R>
 }
 
+@MustUseReturnValues
 interface ActorDirectory<K : Any, M : Any, R : Any> {
     val defaultTimeout: Duration get() = 3.seconds
 
@@ -67,7 +69,9 @@ data class SystemLimits(
     val maxBytes: Long = 8_388_608,
     val maxPendingAsks: Int = 2048,
     val shards: Int = 16,
-    val defaultTimeout: Duration = 3.seconds
+    val defaultTimeout: Duration = 3.seconds,
+    /** Runs on caller and actor threads. Must be thread-safe and non-blocking. */
+    val observe: ((ActorEvent) -> Unit)? = null
 ) {
     init {
         require(defaultTimeout.isFinite() && defaultTimeout.isPositive())
@@ -101,6 +105,7 @@ class CoroutineActorScheduler(
     override suspend fun checkpoint() = yield()
 }
 
+@MustUseReturnValues
 interface ActorSystem {
     /** Each unnamed registration creates an independent directory. Cost is an estimate in bytes. */
     fun <K : Any, M : Any, R : Any> actors(

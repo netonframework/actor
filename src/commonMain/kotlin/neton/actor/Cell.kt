@@ -33,6 +33,7 @@ internal class Cell<M : Any, R : Any>(
     ) {
         // Exactly one of consumer and cancelling waiter can claim a queued message.
         val queued = AtomicBoolean(true)
+        val enqueued = system.limits.mark()
         fun discard() {
             queued.store(false)
             release(cost)
@@ -86,6 +87,24 @@ internal class Cell<M : Any, R : Any>(
     }
 
     override suspend fun ask(message: M, timeout: Duration): Outcome<R> {
+        val limits = system.limits
+        val start = limits.mark()
+        try {
+            val result = askInternal(message, timeout)
+            result.fold(
+                { limits.event(ActorPhase.REPLY, start, ActorResult.COMPLETED) },
+                { limits.event(ActorPhase.ADMISSION, start, ActorResult.REJECTED, it) },
+                { limits.event(ActorPhase.REPLY, start, ActorResult.NOT_STARTED, it) },
+                { limits.event(ActorPhase.REPLY, start, ActorResult.UNKNOWN, it) },
+            )
+            return result
+        } catch (e: CancellationException) {
+            limits.event(ActorPhase.REPLY, start, ActorResult.CANCELLED)
+            throw e
+        }
+    }
+
+    private suspend fun askInternal(message: M, timeout: Duration): Outcome<R> {
         currentCoroutineContext().ensureActive()
         if (system.inside()) return Outcome.Rejected(Reason.Reentrant)
         if (!timeout.isFinite() || !timeout.isPositive()) return Outcome.Rejected(Reason.DeadlineExceeded)
@@ -119,13 +138,24 @@ internal class Cell<M : Any, R : Any>(
             if (count == 0) start = Monotonic.markNow()
             // Return capacity before publishing a reply, even on an immediate dispatcher.
             var result: Outcome<R>? = null
+            var started = false
             try {
                 if (!currentCoroutineContext().isActive) {
                     result = Outcome.NotStarted(Reason.Stopped)
                 } else if (item.deadline.hasPassedNow()) {
                     result = Outcome.NotStarted(Reason.DeadlineExceeded)
                 } else if (item.queued.compareAndSet(true, false)) {
-                    val value = coroutineScope { actor.receive(item.message) }
+                    started = true
+                    system.limits.event(ActorPhase.QUEUE, item.enqueued, ActorResult.COMPLETED)
+                    val begin = system.limits.mark()
+                    val value = try {
+                        withContext(ActorDeadline(item.deadline)) { actor.receive(item.message) }
+                    } catch (failure: Throwable) {
+                        system.limits.event(ActorPhase.EXECUTION, begin,
+                            if (failure is CancellationException) ActorResult.CANCELLED else ActorResult.FAILED)
+                        throw failure
+                    }
+                    system.limits.event(ActorPhase.EXECUTION, begin, ActorResult.COMPLETED)
                     if (item.reply != null) result = Outcome.Completed(value)
                 }
             } catch (t: Throwable) {
@@ -134,6 +164,8 @@ internal class Cell<M : Any, R : Any>(
                 throw t
             } finally {
                 release(item.cost)
+                if (!started) system.limits.event(ActorPhase.QUEUE, item.enqueued, ActorResult.NOT_STARTED,
+                    (result as? Outcome.NotStarted)?.reason)
                 if (result != null) item.reply?.complete(result)
             }
             currentCoroutineContext().ensureActive()
